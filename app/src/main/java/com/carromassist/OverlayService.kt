@@ -2,556 +2,410 @@
 package com.carromassist
 
 import android.app.*
-import android.content.*
-import android.content.pm.ServiceInfo
+import android.content.Context
+import android.content.Intent
 import android.graphics.*
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.view.*
 import android.view.WindowManager.LayoutParams
-import android.view.WindowManager.LayoutParams.*
-import android.view.Gravity
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlin.math.*
 
 class OverlayService : Service() {
 
     companion object {
-        const val EXTRA_RESULT_CODE = "result_code"
-        const val EXTRA_RESULT_DATA = "result_data"
-        const val NOTIF_CHANNEL = "carrom_pro"
         var isRunning = false
+        const val ACTION_START = "com.carromassist.START"
+        const val ACTION_STOP = "com.carromassist.STOP"
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_DATA = "data"
+        private const val CHANNEL_ID = "carrom_overlay"
+        private const val NOTIFICATION_ID = 101
     }
 
-    private lateinit var wm: WindowManager
-    private lateinit var overlayView: OverlayView
-    private lateinit var projection: MediaProjection
-    private lateinit var imageReader: ImageReader
-    private lateinit var virtualDisplay: VirtualDisplay
+    private lateinit var windowManager: WindowManager
+    private var overlayView: OverlayView? = null
+    private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var handlerThread: HandlerThread? = null
+    private var handler: Handler? = null
 
-    private val handler = Handler(Looper.getMainLooper())
-
-    private var screenW = 0
-    private var screenH = 0
+    private var screenWidth = 0
+    private var screenHeight = 0
     private var screenDensity = 0
 
-    private var bufferBmp: Bitmap? = null
-    private var procBmp: Bitmap? = null
+    private var processing = false
+    private val lock = Any()
 
-    @Volatile private var processing = false
-    private var lastMatchTime = 0L
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        createNotificationChannel()
+    }
 
-    override fun onBind(intent: Intent?) = null
-
-    override fun onStartCommand(
-        intent: Intent?,
-        flags: Int,
-        startId: Int
-    ): Int {
-
-        if (intent?.action == "STOP") {
-            stopSelf()
-            return START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                if (isRunning) return START_STICKY
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val data = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_DATA)
+                }
+                if (data == null || resultCode != Activity.RESULT_OK) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startForeground(NOTIFICATION_ID, buildNotification())
+                startCapture(resultCode, data)
+            }
         }
+        return START_STICKY
+    }
 
-        if (isRunning) return START_NOT_STICKY
-
-        isRunning = true
-
-        startForeground(
-            1,
-            buildNotification(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        )
-
-        val metrics = resources.displayMetrics
-
-        screenW = metrics.widthPixels
-        screenH = metrics.heightPixels
-        screenDensity = metrics.densityDpi
-
-        val code = intent?.getIntExtra(
-            EXTRA_RESULT_CODE,
-            Activity.RESULT_CANCELED
-        ) ?: Activity.RESULT_CANCELED
-
-        val data = intent?.getParcelableExtra<Intent>(
-            EXTRA_RESULT_DATA
-        )
-
-        if (data == null || code != Activity.RESULT_OK) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
+    private fun startCapture(resultCode: Int, data: Intent) {
         try {
-            setupMediaProjection(code, data)
-            setupOverlay()
-            scheduleLoop()
+            val metrics = resources.displayMetrics
+            screenWidth = metrics.widthPixels
+            screenHeight = metrics.heightPixels
+            screenDensity = metrics.densityDpi
+
+            handlerThread = HandlerThread("CarromCapture").also { it.start() }
+            handler = Handler(handlerThread!!.looper)
+
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            projection = manager.getMediaProjection(resultCode, data)
+
+            imageReader = ImageReader.newInstance(
+                screenWidth,
+                screenHeight,
+                PixelFormat.RGBA_8888,
+                2
+            )
+
+            virtualDisplay = projection?.createVirtualDisplay(
+                "CarromCapture",
+                screenWidth,
+                screenHeight,
+                screenDensity,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                imageReader?.surface,
+                null,
+                handler
+            )
+
+            showOverlay()
+            imageReader?.setOnImageAvailableListener({ reader ->
+                processLatestFrame(reader)
+            }, handler)
+
+            isRunning = true
         } catch (e: Exception) {
-            android.util.Log.e("CarromService", "Start failed", e)
+            Toast.makeText(this, "Capture error: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
         }
-
-        return START_NOT_STICKY
     }
 
-    private fun setupMediaProjection(
-        code: Int,
-        data: Intent
-    ) {
-        val manager = getSystemService(
-            MEDIA_PROJECTION_SERVICE
-        ) as MediaProjectionManager
-
-        projection = manager.getMediaProjection(code, data)
-
-        imageReader = ImageReader.newInstance(
-            screenW,
-            screenH,
-            PixelFormat.RGBA_8888,
-            3
-        )
-
-        virtualDisplay = projection.createVirtualDisplay(
-            "CarromPro",
-            screenW,
-            screenH,
-            screenDensity,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader.surface,
-            null,
-            handler
-        )
-    }
-
-    private fun setupOverlay() {
-
-        wm = getSystemService(WINDOW_SERVICE) as WindowManager
-
+    private fun showOverlay() {
         overlayView = OverlayView(this)
-
         val params = LayoutParams(
             LayoutParams.MATCH_PARENT,
             LayoutParams.MATCH_PARENT,
-            LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (Build.VERSION.SDK_INT >= 26)
+                LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                LayoutParams.TYPE_PHONE,
             LayoutParams.FLAG_NOT_FOCUSABLE or
                 LayoutParams.FLAG_NOT_TOUCHABLE or
                 LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
-
-        params.gravity = Gravity.TOP or Gravity.START
-
-        wm.addView(overlayView, params)
+        windowManager.addView(overlayView, params)
     }
 
-    private fun scheduleLoop() {
+    private fun processLatestFrame(reader: ImageReader) {
+        synchronized(lock) {
+            if (processing) return
+            processing = true
+        }
 
-        if (!isRunning) return
-
-        handler.postDelayed({
-            processFrame()
-            scheduleLoop()
-        }, 100L)
-    }
-
-    private fun processFrame() {
-
-        if (processing) return
-
-        val image = try {
-            imageReader.acquireLatestImage()
-        } catch (e: Exception) {
-            null
-        } ?: return
-
-        processing = true
-
+        var image: Image? = null
         try {
+            image = reader.acquireLatestImage()
+            if (image == null) {
+                synchronized(lock) { processing = false }
+                return
+            }
 
             val plane = image.planes[0]
             val buffer = plane.buffer
-
-            val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-            val bitmapWidth = rowStride / pixelStride
+            val rowStride = plane.rowStride
+            val rowPadding = rowStride - pixelStride * screenWidth
 
-            if (bufferBmp == null ||
-                bufferBmp!!.width != bitmapWidth ||
-                bufferBmp!!.height != screenH
-            ) {
-
-                bufferBmp = Bitmap.createBitmap(
-                    bitmapWidth,
-                    screenH,
-                    Bitmap.Config.ARGB_8888
-                )
-
-                procBmp = Bitmap.createBitmap(
-                    screenW,
-                    screenH,
-                    Bitmap.Config.ARGB_8888
-                )
-            }
-
-            bufferBmp!!.copyPixelsFromBuffer(buffer)
-
-            val source = bufferBmp!!
-            val target = procBmp!!
-
-            Canvas(target).drawBitmap(
-                source,
-                0f,
-                0f,
-                null
+            val paddedBitmap = Bitmap.createBitmap(
+                screenWidth + rowPadding / pixelStride,
+                screenHeight,
+                Bitmap.Config.ARGB_8888
             )
+            paddedBitmap.copyPixelsFromBuffer(buffer)
 
-            Thread {
-
-                try {
-
-                    val result = VisionEngine.detect(target)
-
-                    if (result.boardRect != null) {
-
-                        PhysicsEngine.boardLeft =
-                            result.boardRect.left
-
-                        PhysicsEngine.boardTop =
-                            result.boardRect.top
-
-                        PhysicsEngine.boardRight =
-                            result.boardRect.right
-
-                        PhysicsEngine.boardBottom =
-                            result.boardRect.bottom
-
-                        PhysicsEngine.pockets =
-                            result.pockets
-
-                        lastMatchTime =
-                            SystemClock.uptimeMillis()
-                    }
-
-                    val trajectory =
-                        if (result.striker != null &&
-                            result.boardRect != null
-                        ) {
-                            autoAim(
-                                result.striker,
-                                result.coins
-                            )
-                        } else {
-                            null
-                        }
-
-                    handler.post {
-
-                        if (isRunning) {
-                            overlayView.update(
-                                result,
-                                trajectory
-                            )
-                        }
-
-                        processing = false
-                    }
-
-                } catch (e: Exception) {
-
-                    android.util.Log.e(
-                        "CarromService",
-                        "Frame processing failed",
-                        e
-                    )
-
-                    handler.post {
-                        processing = false
-                    }
-                }
-
-            }.start()
-
-        } catch (e: Exception) {
-
-            processing = false
-
-            android.util.Log.e(
-                "CarromService",
-                "Capture failed",
-                e
+            val bitmap = Bitmap.createBitmap(
+                paddedBitmap,
+                0,
+                0,
+                screenWidth,
+                screenHeight
             )
-
-        } finally {
+            paddedBitmap.recycle()
             image.close()
+            image = null
+
+            val result = VisionEngine.detect(bitmap)
+
+            handler?.post {
+                try {
+                    overlayView?.updateDetection(result)
+                } finally {
+                    bitmap.recycle()
+                    synchronized(lock) { processing = false }
+                }
+            }
+        } catch (e: Exception) {
+            image?.close()
+            synchronized(lock) { processing = false }
         }
     }
 
-    private fun autoAim(
-        striker: Circle,
-        coins: List<Circle>
-    ): TrajectoryResult? {
-
-        if (coins.isEmpty()) return null
-        if (PhysicsEngine.pockets.isEmpty()) return null
-
-        var bestResult: TrajectoryResult? = null
-        var bestScore = Float.MAX_VALUE
-
-        for (coin in coins) {
-
-            for (pocket in PhysicsEngine.pockets) {
-
-                val px = pocket.x - coin.cx
-                val py = pocket.y - coin.cy
-
-                val length = sqrt(px * px + py * py)
-
-                if (length < 1f) continue
-
-                val ux = px / length
-                val uy = py / length
-
-                val ghostX =
-                    coin.cx - ux * (coin.r + striker.r)
-
-                val ghostY =
-                    coin.cy - uy * (coin.r + striker.r)
-
-                val dx = ghostX - striker.cx
-                val dy = ghostY - striker.cy
-
-                val distance = sqrt(dx * dx + dy * dy)
-
-                if (distance < 1f) continue
-
-                val (nx, ny) =
-                    PhysicsEngine.normalize(dx, dy)
-
-                val result = PhysicsEngine.trace(
-                    striker.cx,
-                    striker.cy,
-                    nx,
-                    ny,
-                    coins,
-                    striker.r
-                )
-
-                if (result.hitCoin != null) {
-
-                    val score =
-                        distance +
-                        abs(distance - length) * 0.05f
-
-                    if (score < bestScore) {
-                        bestScore = score
-                        bestResult = result
-                    }
-                }
-            }
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Carrom Aim",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
         }
-
-        return bestResult
     }
 
     private fun buildNotification(): Notification {
-
-        val channel = NotificationChannel(
-            NOTIF_CHANNEL,
-            "Carrom Assist",
-            NotificationManager.IMPORTANCE_LOW
-        )
-
-        (getSystemService(NOTIFICATION_SERVICE)
-            as NotificationManager)
-            .createNotificationChannel(channel)
-
-        val stopIntent = PendingIntent.getService(
+        val stopIntent = Intent(this, OverlayService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val pendingIntent = PendingIntent.getService(
             this,
-            0,
-            Intent(this, OverlayService::class.java)
-                .setAction("STOP"),
-            PendingIntent.FLAG_IMMUTABLE or
-                PendingIntent.FLAG_UPDATE_CURRENT
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
         )
 
-        return NotificationCompat.Builder(
-            this,
-            NOTIF_CHANNEL
-        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Yalla Carrom Aim")
-            .setContentText("Automatic aiming active")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                "STOP",
-                stopIntent
-            )
+            .setContentText("Automatic aiming is active")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .addAction(android.R.drawable.ic_media_pause, "Stop", pendingIntent)
+            .setOngoing(true)
             .build()
     }
 
     override fun onDestroy() {
-
         isRunning = false
-
-        handler.removeCallbacksAndMessages(null)
-
         try {
-            if (::virtualDisplay.isInitialized) {
-                virtualDisplay.release()
+            imageReader?.setOnImageAvailableListener(null, null)
+            virtualDisplay?.release()
+            imageReader?.close()
+            projection?.stop()
+            overlayView?.let {
+                windowManager.removeView(it)
             }
-
-            if (::imageReader.isInitialized) {
-                imageReader.close()
-            }
-
-            if (::projection.isInitialized) {
-                projection.stop()
-            }
-
-            if (::overlayView.isInitialized &&
-                overlayView.isAttachedToWindow
-            ) {
-                wm.removeView(overlayView)
-            }
-
-        } catch (e: Exception) {
-            android.util.Log.e(
-                "CarromService",
-                "Cleanup failed",
-                e
-            )
+            handlerThread?.quitSafely()
+        } catch (_: Exception) {
         }
-
-        bufferBmp?.recycle()
-        procBmp?.recycle()
-
+        overlayView = null
+        virtualDisplay = null
+        imageReader = null
+        projection = null
+        handler = null
+        handlerThread = null
         super.onDestroy()
     }
-}
 
-class OverlayView(context: Context) : View(context) {
+    override fun onBind(intent: Intent?) = null
 
-    private var detection: VisionEngine.DetectionResult? = null
-    private var trajectory: TrajectoryResult? = null
+    private inner class OverlayView(context: Context) : View(context) {
 
-    private val red = Color.parseColor("#FF1744")
-    private val green = Color.parseColor("#00FFC8")
-    private val yellow = Color.YELLOW
+        private var detection: DetectionResult? = null
 
-    private val aimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = red
-        strokeWidth = 7f
-        style = Paint.Style.STROKE
-        setShadowLayer(15f, 0f, 0f, red)
-    }
-
-    private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = green
-        strokeWidth = 5f
-        style = Paint.Style.STROKE
-        setShadowLayer(10f, 0f, 0f, green)
-    }
-
-    private val bouncePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = yellow
-        strokeWidth = 4f
-        style = Paint.Style.STROKE
-        pathEffect = DashPathEffect(
-            floatArrayOf(18f, 12f),
-            0f
-        )
-    }
-
-    private val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(100, 255, 23, 68)
-        style = Paint.Style.FILL
-    }
-
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = red
-        textSize = 36f
-        typeface = Typeface.DEFAULT_BOLD
-    }
-
-    fun update(
-        d: VisionEngine.DetectionResult,
-        t: TrajectoryResult?
-    ) {
-        detection = d
-        trajectory = t
-        invalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-
-        super.onDraw(canvas)
-
-        val det = detection ?: return
-        val striker = det.striker ?: return
-        val traj = trajectory
-
-        if (traj == null) {
-            canvas.drawText(
-                "SEARCHING TARGET...",
-                30f,
-                80f,
-                textPaint
-            )
-            return
+        private val aimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00FF00")
+            strokeWidth = 5f
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
         }
 
-        canvas.drawCircle(
-            striker.cx,
-            striker.cy,
-            striker.r + 8f,
-            aimPaint
-        )
+        private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00FFC8")
+            strokeWidth = 4f
+            style = Paint.Style.STROKE
+            pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        }
 
-        traj.segments.forEachIndexed { index, segment ->
+        private val bouncePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.YELLOW
+            strokeWidth = 4f
+            style = Paint.Style.STROKE
+        }
+
+        private val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00FF00")
+            strokeWidth = 3f
+            style = Paint.Style.STROKE
+        }
+
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00FF00")
+            textSize = 30f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        fun updateDetection(result: DetectionResult) {
+            detection = result
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+
+            val data = detection ?: return
+            val striker = data.striker ?: return
+            val coins = data.coins
+            val pockets = data.pockets
+
+            if (coins.isEmpty() || pockets.isEmpty()) {
+                canvas.drawText("SCANNING BOARD...", 30f, 60f, textPaint)
+                return
+            }
+
+            val best = findBestAim(striker, coins, pockets) ?: run {
+                canvas.drawText("NO CLEAR SHOT", 30f, 60f, textPaint)
+                return
+            }
+
+            val result = best.second
 
             canvas.drawLine(
-                segment.first.x,
-                segment.first.y,
-                segment.second.x,
-                segment.second.y,
-                if (index == 0) aimPaint else bouncePaint
+                striker.cx,
+                striker.cy,
+                best.first.x,
+                best.first.y,
+                aimPaint
             )
-        }
 
-        traj.ghostBallCenter?.let {
             canvas.drawCircle(
-                it.x,
-                it.y,
+                best.first.x,
+                best.first.y,
                 striker.r,
                 ghostPaint
             )
+
+            result.segments.forEach { segment ->
+                canvas.drawLine(
+                    segment.start.x,
+                    segment.start.y,
+                    segment.end.x,
+                    segment.end.y,
+                    aimPaint
+                )
+            }
+
+            result.coinDeflectSegments.forEach { segment ->
+                canvas.drawLine(
+                    segment.start.x,
+                    segment.start.y,
+                    segment.end.x,
+                    segment.end.y,
+                    deflectPaint
+                )
+            }
+
+            canvas.drawText("AUTO AIM", 30f, 60f, textPaint)
         }
 
-        traj.coinDeflectSegments.forEach { segment ->
+        private fun findBestAim(
+            striker: Circle,
+            coins: List<Circle>,
+            pockets: List<PointF>
+        ): Pair<PointF, TrajectoryResult>? {
 
-            canvas.drawLine(
-                segment.first.x,
-                segment.first.y,
-                segment.second.x,
-                segment.second.y,
-                deflectPaint
-            )
+            var best: Pair<PointF, TrajectoryResult>? = null
+            var bestScore = Float.NEGATIVE_INFINITY
+
+            for (coin in coins) {
+                for (pocket in pockets) {
+                    val dx = pocket.x - coin.cx
+                    val dy = pocket.y - coin.cy
+                    val distance = hypot(dx, dy)
+
+                    if (distance < 1f) continue
+
+                    val ux = dx / distance
+                    val uy = dy / distance
+
+                    val ghostX = coin.cx - ux * (striker.r + coin.r)
+                    val ghostY = coin.cy - uy * (striker.r + coin.r)
+
+                    val aimPoint = PointF(ghostX, ghostY)
+
+                    val aimDx = ghostX - striker.cx
+                    val aimDy = ghostY - striker.cy
+                    val aimDistance = hypot(aimDx, aimDy)
+
+                    if (aimDistance < 1f) continue
+
+                    val direction = PointF(
+                        aimDx / aimDistance,
+                        aimDy / aimDistance
+                    )
+
+                    val simulation = PhysicsEngine.trace(
+                        striker,
+                        direction,
+                        coins
+                    )
+
+                    if (simulation.hitCoin == null) continue
+
+                    val alignment = (
+                        (simulation.hitCoin.cx - coin.cx).pow(2) +
+                            (simulation.hitCoin.cy - coin.cy).pow(2)
+                        )
+
+                    val score = -alignment - aimDistance * 0.05f
+
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = Pair(aimPoint, simulation)
+                    }
+                }
+            }
+
+            return best
         }
-
-        canvas.drawText(
-            if (traj.hitCoin != null)
-                "TARGET FOUND"
-            else
-                "CALCULATING...",
-            30f,
-            80f,
-            textPaint
-        )
     }
 }
