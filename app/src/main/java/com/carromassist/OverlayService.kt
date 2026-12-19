@@ -26,6 +26,7 @@ class OverlayService : Service() {
         const val ACTION_STOP = "com.carromassist.STOP"
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_DATA = "data"
+        const val EXTRA_RESULT_DATA = EXTRA_DATA
         private const val CHANNEL_ID = "carrom_overlay"
         private const val NOTIFICATION_ID = 101
     }
@@ -41,6 +42,7 @@ class OverlayService : Service() {
     private var screenWidth = 0
     private var screenHeight = 0
     private var screenDensity = 0
+
     private var processing = false
     private val lock = Any()
 
@@ -50,43 +52,52 @@ class OverlayService : Service() {
         createNotificationChannel()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopSelf()
-                return START_NOT_STICKY
-            }
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
 
-            ACTION_START -> {
-                if (isRunning) return START_STICKY
-
-                val resultCode = intent.getIntExtra(
-                    EXTRA_RESULT_CODE,
-                    Activity.RESULT_CANCELED
-                )
-
-                val data = if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(EXTRA_DATA, Intent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    intent.getParcelableExtra(EXTRA_DATA)
-                }
-
-                if (data == null || resultCode != Activity.RESULT_OK) {
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-
-                startForeground(NOTIFICATION_ID, buildNotification())
-                startCapture(resultCode, data)
-            }
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
         }
+
+        if (isRunning) return START_STICKY
+
+        val request = intent ?: run {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val resultCode = request.getIntExtra(
+            EXTRA_RESULT_CODE,
+            Activity.RESULT_CANCELED
+        )
+
+        val data: Intent? =
+            if (Build.VERSION.SDK_INT >= 33) {
+                request.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                request.getParcelableExtra(EXTRA_DATA)
+            }
+
+        if (data == null || resultCode != Activity.RESULT_OK) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        startForeground(NOTIFICATION_ID, buildNotification())
+        startCapture(resultCode, data)
+
         return START_STICKY
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
         try {
             val metrics = resources.displayMetrics
+
             screenWidth = metrics.widthPixels
             screenHeight = metrics.heightPixels
             screenDensity = metrics.densityDpi
@@ -94,10 +105,12 @@ class OverlayService : Service() {
             handlerThread = HandlerThread("CarromCapture").also {
                 it.start()
             }
+
             handler = Handler(handlerThread!!.looper)
 
             val manager =
-                getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                getSystemService(MEDIA_PROJECTION_SERVICE)
+                        as MediaProjectionManager
 
             projection = manager.getMediaProjection(resultCode, data)
 
@@ -149,8 +162,8 @@ class OverlayService : Service() {
             else
                 LayoutParams.TYPE_PHONE,
             LayoutParams.FLAG_NOT_FOCUSABLE or
-                LayoutParams.FLAG_NOT_TOUCHABLE or
-                LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    LayoutParams.FLAG_NOT_TOUCHABLE or
+                    LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
 
@@ -169,7 +182,9 @@ class OverlayService : Service() {
             image = reader.acquireLatestImage()
 
             if (image == null) {
-                synchronized(lock) { processing = false }
+                synchronized(lock) {
+                    processing = false
+                }
                 return
             }
 
@@ -206,13 +221,22 @@ class OverlayService : Service() {
                     overlayView?.updateDetection(result)
                 } finally {
                     bitmap.recycle()
-                    synchronized(lock) { processing = false }
+                    synchronized(lock) {
+                        processing = false
+                    }
+                }
+            } ?: run {
+                bitmap.recycle()
+                synchronized(lock) {
+                    processing = false
                 }
             }
 
         } catch (e: Exception) {
             image?.close()
-            synchronized(lock) { processing = false }
+            synchronized(lock) {
+                processing = false
+            }
         }
     }
 
@@ -239,9 +263,9 @@ class OverlayService : Service() {
             1,
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or
-                if (Build.VERSION.SDK_INT >= 23)
-                    PendingIntent.FLAG_IMMUTABLE
-                else 0
+                    if (Build.VERSION.SDK_INT >= 23)
+                        PendingIntent.FLAG_IMMUTABLE
+                    else 0
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -289,18 +313,16 @@ class OverlayService : Service() {
 
     private inner class OverlayView(context: Context) : View(context) {
 
-        private var detection: DetectionResult? = null
+        private var detection: VisionEngine.DetectionResult? = null
 
-        // GREEN MAIN AIM LINE
         private val aimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.GREEN
             strokeWidth = 6f
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
-            setShadowLayer(12f, 0f, 0f, Color.GREEN)
+            setShadowLayer(10f, 0f, 0f, Color.GREEN)
         }
 
-        // GREEN DEFLECTION LINE
         private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.GREEN
             strokeWidth = 4f
@@ -320,7 +342,7 @@ class OverlayService : Service() {
             typeface = Typeface.DEFAULT_BOLD
         }
 
-        fun updateDetection(result: DetectionResult) {
+        fun updateDetection(result: VisionEngine.DetectionResult) {
             detection = result
             invalidate()
         }
@@ -329,15 +351,36 @@ class OverlayService : Service() {
             super.onDraw(canvas)
 
             val data = detection ?: return
+
             val striker = data.striker ?: run {
-                canvas.drawText("STRIKER NOT DETECTED", 30f, 60f, textPaint)
+                canvas.drawText(
+                    "STRIKER NOT DETECTED",
+                    30f,
+                    60f,
+                    textPaint
+                )
                 return
             }
 
-            if (data.coins.isEmpty() || data.pockets.isEmpty()) {
-                canvas.drawText("SCANNING BOARD...", 30f, 60f, textPaint)
+            val board = data.boardRect
+
+            if (board == null || data.coins.isEmpty() ||
+                data.pockets.isEmpty()
+            ) {
+                canvas.drawText(
+                    "SCANNING BOARD...",
+                    30f,
+                    60f,
+                    textPaint
+                )
                 return
             }
+
+            PhysicsEngine.boardLeft = board.left
+            PhysicsEngine.boardTop = board.top
+            PhysicsEngine.boardRight = board.right
+            PhysicsEngine.boardBottom = board.bottom
+            PhysicsEngine.pockets = data.pockets
 
             val best = findBestAim(
                 striker,
@@ -346,14 +389,18 @@ class OverlayService : Service() {
             )
 
             if (best == null) {
-                canvas.drawText("NO CLEAR SHOT", 30f, 60f, textPaint)
+                canvas.drawText(
+                    "NO CLEAR SHOT",
+                    30f,
+                    60f,
+                    textPaint
+                )
                 return
             }
 
             val aimPoint = best.first
             val result = best.second
 
-            // Main green line from striker to ghost ball
             canvas.drawLine(
                 striker.cx,
                 striker.cy,
@@ -362,7 +409,6 @@ class OverlayService : Service() {
                 aimPaint
             )
 
-            // Ghost ball
             canvas.drawCircle(
                 aimPoint.x,
                 aimPoint.y,
@@ -370,29 +416,32 @@ class OverlayService : Service() {
                 ghostPaint
             )
 
-            // Simulated striker trajectory
             result.segments.forEach { segment ->
                 canvas.drawLine(
-                    segment.start.x,
-                    segment.start.y,
-                    segment.end.x,
-                    segment.end.y,
+                    segment.first.x,
+                    segment.first.y,
+                    segment.second.x,
+                    segment.second.y,
                     aimPaint
                 )
             }
 
-            // Coin trajectory after collision
             result.coinDeflectSegments.forEach { segment ->
                 canvas.drawLine(
-                    segment.start.x,
-                    segment.start.y,
-                    segment.end.x,
-                    segment.end.y,
+                    segment.first.x,
+                    segment.first.y,
+                    segment.second.x,
+                    segment.second.y,
                     deflectPaint
                 )
             }
 
-            canvas.drawText("AUTO AIM", 30f, 60f, textPaint)
+            canvas.drawText(
+                "AUTO AIM",
+                30f,
+                60f,
+                textPaint
+            )
         }
 
         private fun findBestAim(
@@ -416,8 +465,11 @@ class OverlayService : Service() {
                     val ux = dx / distance
                     val uy = dy / distance
 
-                    val ghostX = coin.cx - ux * (striker.r + coin.r)
-                    val ghostY = coin.cy - uy * (striker.r + coin.r)
+                    val ghostX =
+                        coin.cx - ux * (striker.r + coin.r)
+
+                    val ghostY =
+                        coin.cy - uy * (striker.r + coin.r)
 
                     val aimPoint = PointF(ghostX, ghostY)
 
@@ -427,15 +479,18 @@ class OverlayService : Service() {
 
                     if (aimDistance < 1f) continue
 
-                    val direction = PointF(
-                        aimDx / aimDistance,
-                        aimDy / aimDistance
+                    val direction = PhysicsEngine.normalize(
+                        aimDx,
+                        aimDy
                     )
 
                     val simulation = PhysicsEngine.trace(
-                        striker,
-                        direction,
-                        coins
+                        striker.cx,
+                        striker.cy,
+                        direction.first,
+                        direction.second,
+                        coins,
+                        striker.r
                     )
 
                     val hit = simulation.hitCoin ?: continue
@@ -444,6 +499,8 @@ class OverlayService : Service() {
                         hit.cx - coin.cx,
                         hit.cy - coin.cy
                     )
+
+                    if (error > coin.r + 5f) continue
 
                     val score = -error - aimDistance * 0.05f
 
