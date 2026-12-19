@@ -13,6 +13,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.view.*
 import android.view.WindowManager.LayoutParams
+import android.view.WindowManager.LayoutParams.*
 import android.view.Gravity
 import androidx.core.app.NotificationCompat
 import kotlin.math.*
@@ -41,7 +42,7 @@ class OverlayService : Service() {
     private var bufferBmp: Bitmap? = null
     private var procBmp: Bitmap? = null
 
-    private var processing = false
+    @Volatile private var processing = false
     private var lastMatchTime = 0L
 
     override fun onBind(intent: Intent?) = null
@@ -103,7 +104,6 @@ class OverlayService : Service() {
         code: Int,
         data: Intent
     ) {
-
         val manager = getSystemService(
             MEDIA_PROJECTION_SERVICE
         ) as MediaProjectionManager
@@ -136,12 +136,12 @@ class OverlayService : Service() {
         overlayView = OverlayView(this)
 
         val params = LayoutParams(
-            MATCH_PARENT,
-            MATCH_PARENT,
-            TYPE_APPLICATION_OVERLAY,
-            FLAG_NOT_FOCUSABLE or
-                FLAG_NOT_TOUCHABLE or
-                FLAG_LAYOUT_IN_SCREEN,
+            LayoutParams.MATCH_PARENT,
+            LayoutParams.MATCH_PARENT,
+            LayoutParams.TYPE_APPLICATION_OVERLAY,
+            LayoutParams.FLAG_NOT_FOCUSABLE or
+                LayoutParams.FLAG_NOT_TOUCHABLE or
+                LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
 
@@ -155,11 +155,8 @@ class OverlayService : Service() {
         if (!isRunning) return
 
         handler.postDelayed({
-
             processFrame()
-
             scheduleLoop()
-
         }, 100L)
     }
 
@@ -182,7 +179,6 @@ class OverlayService : Service() {
 
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-
             val bitmapWidth = rowStride / pixelStride
 
             if (bufferBmp == null ||
@@ -208,9 +204,7 @@ class OverlayService : Service() {
             val source = bufferBmp!!
             val target = procBmp!!
 
-            val canvas = Canvas(target)
-
-            canvas.drawBitmap(
+            Canvas(target).drawBitmap(
                 source,
                 0f,
                 0f,
@@ -294,7 +288,6 @@ class OverlayService : Service() {
             )
 
         } finally {
-
             image.close()
         }
     }
@@ -305,7 +298,6 @@ class OverlayService : Service() {
     ): TrajectoryResult? {
 
         if (coins.isEmpty()) return null
-
         if (PhysicsEngine.pockets.isEmpty()) return null
 
         var bestResult: TrajectoryResult? = null
@@ -357,7 +349,6 @@ class OverlayService : Service() {
                         abs(distance - length) * 0.05f
 
                     if (score < bestScore) {
-
                         bestScore = score
                         bestResult = result
                     }
@@ -449,22 +440,22 @@ class OverlayView(context: Context) : View(context) {
     private var detection: VisionEngine.DetectionResult? = null
     private var trajectory: TrajectoryResult? = null
 
+    private val red = Color.parseColor("#FF1744")
     private val green = Color.parseColor("#00FFC8")
-    private val red = Color.RED
     private val yellow = Color.YELLOW
 
     private val aimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = green
-        strokeWidth = 6f
+        color = red
+        strokeWidth = 7f
         style = Paint.Style.STROKE
-        setShadowLayer(12f, 0f, 0f, green)
+        setShadowLayer(15f, 0f, 0f, red)
     }
 
     private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = red
+        color = green
         strokeWidth = 5f
         style = Paint.Style.STROKE
-        setShadowLayer(10f, 0f, 0f, red)
+        setShadowLayer(10f, 0f, 0f, green)
     }
 
     private val bouncePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -478,12 +469,12 @@ class OverlayView(context: Context) : View(context) {
     }
 
     private val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(100, 0, 255, 200)
+        color = Color.argb(100, 255, 23, 68)
         style = Paint.Style.FILL
     }
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = green
+        color = red
         textSize = 36f
         typeface = Typeface.DEFAULT_BOLD
     }
@@ -502,9 +493,7 @@ class OverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
 
         val det = detection ?: return
-
         val striker = det.striker ?: return
-
         val traj = trajectory
 
         if (traj == null) {
@@ -517,7 +506,6 @@ class OverlayView(context: Context) : View(context) {
             return
         }
 
-        // Striker position
         canvas.drawCircle(
             striker.cx,
             striker.cy,
@@ -525,7 +513,6 @@ class OverlayView(context: Context) : View(context) {
             aimPaint
         )
 
-        // Main aiming trajectory
         traj.segments.forEachIndexed { index, segment ->
 
             canvas.drawLine(
@@ -537,9 +524,7 @@ class OverlayView(context: Context) : View(context) {
             )
         }
 
-        // Ghost ball position
         traj.ghostBallCenter?.let {
-
             canvas.drawCircle(
                 it.x,
                 it.y,
@@ -548,7 +533,6 @@ class OverlayView(context: Context) : View(context) {
             )
         }
 
-        // Coin direction after impact
         traj.coinDeflectSegments.forEach { segment ->
 
             canvas.drawLine(
@@ -560,27 +544,14 @@ class OverlayView(context: Context) : View(context) {
             )
         }
 
-        // Target status
-        if (traj.hitCoin != null) {
-
-            canvas.drawText(
-                if (traj.pocketedCoin != null)
-                    "TARGET POCKET!"
-                else
-                    "TARGET FOUND",
-                30f,
-                80f,
-                textPaint
-            )
-
-        } else {
-
-            canvas.drawText(
+        canvas.drawText(
+            if (traj.hitCoin != null)
+                "TARGET FOUND"
+            else
                 "CALCULATING...",
-                30f,
-                80f,
-                textPaint
-            )
-        }
+            30f,
+            80f,
+            textPaint
+        )
     }
 }
