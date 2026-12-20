@@ -8,15 +8,17 @@ import android.util.Log
 import org.opencv.android.Utils
 import org.opencv.core.*
 import org.opencv.imgproc.Imgproc
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 object VisionEngine {
 
-    // Wooden Carrom Board HSV
-    private val BOARD_LOWER =
-        Scalar(5.0, 25.0, 80.0)
+    private const val TAG = "VisionEngine"
 
-    private val BOARD_UPPER =
-        Scalar(35.0, 220.0, 255.0)
+    // Yalla Ludo wooden board HSV
+    private val BOARD_LOWER = Scalar(5.0, 20.0, 65.0)
+    private val BOARD_UPPER = Scalar(35.0, 240.0, 255.0)
 
     data class DetectionResult(
         val striker: Circle?,
@@ -43,31 +45,28 @@ object VisionEngine {
 
             Utils.bitmapToMat(bitmap, src)
 
-            if (src.empty()) {
-                return emptyResult()
-            }
+            if (src.empty()) return emptyResult()
 
-            // RGB2HSV accepts 3 or 4 channel input
+            // Android Bitmap is RGBA
             Imgproc.cvtColor(
                 src,
                 hsv,
-                Imgproc.COLOR_RGB2HSV
+                Imgproc.COLOR_RGBA2HSV
             )
 
-            val boardRect = detectBoard(
-                hsv,
-                src.width(),
-                src.height()
-            ) ?: return emptyResult()
-
-            val pockets = derivePockets(boardRect)
-
-            // RGB2GRAY also accepts 3 or 4 channel input
             Imgproc.cvtColor(
                 src,
                 gray,
-                Imgproc.COLOR_RGB2GRAY
+                Imgproc.COLOR_RGBA2GRAY
             )
+
+            val board = detectBoard(
+                hsv,
+                src.cols(),
+                src.rows()
+            ) ?: return emptyResult()
+
+            val pockets = derivePockets(board)
 
             Imgproc.medianBlur(
                 gray,
@@ -75,16 +74,31 @@ object VisionEngine {
                 5
             )
 
+            val minDimension = min(
+                src.cols(),
+                src.rows()
+            ).toDouble()
+
+            val minRadius = max(
+                7,
+                (minDimension * 0.011).toInt()
+            )
+
+            val maxRadius = max(
+                minRadius + 5,
+                (minDimension * 0.040).toInt()
+            )
+
             Imgproc.HoughCircles(
                 gray,
                 circles,
                 Imgproc.HOUGH_GRADIENT,
                 1.2,
-                25.0,
+                max(18.0, minDimension * 0.027),
                 100.0,
-                28.0,
-                10,
-                45
+                24.0,
+                minRadius,
+                maxRadius
             )
 
             var striker: Circle? = null
@@ -105,9 +119,13 @@ object VisionEngine {
                     val cy = data[1].toFloat()
                     val radius = data[2].toFloat()
 
-                    if (!boardRect.contains(cx, cy)) {
+                    if (!board.contains(cx, cy)) {
                         continue
                     }
+
+                    if (radius < minRadius ||
+                        radius > maxRadius
+                    ) continue
 
                     val color = getAverageHSV(
                         hsv,
@@ -120,43 +138,59 @@ object VisionEngine {
                     val s = color[1]
                     val v = color[2]
 
-                    val detectedCircle =
-                        Circle(cx, cy, radius)
+                    val detected = Circle(
+                        cx,
+                        cy,
+                        radius
+                    )
 
-                    if (isStriker(h, s, v)) {
+                    when {
 
-                        // Keep largest green candidate
-                        if (striker == null ||
-                            radius > strikerRadius
-                        ) {
-                            striker = detectedCircle
-                            strikerRadius = radius
+                        isStriker(h, s, v) -> {
+
+                            if (striker == null ||
+                                radius > strikerRadius
+                            ) {
+                                striker = detected
+                                strikerRadius = radius
+                            }
                         }
 
-                    } else if (isCoinColor(h, s, v)) {
+                        isCoinColor(h, s, v) -> {
 
-                        coins.add(detectedCircle)
+                            if (!isDuplicate(
+                                    detected,
+                                    coins
+                                )
+                            ) {
+                                coins.add(detected)
+                            }
+                        }
                     }
                 }
             }
 
             Log.d(
-                "VisionEngine",
-                "Board detected. Striker=${striker != null}, Coins=${coins.size}"
+                TAG,
+                "YALLA DETECTION: " +
+                    "Board=true, " +
+                    "Striker=${striker != null}, " +
+                    "Coins=${coins.size}, " +
+                    "Pockets=${pockets.size}"
             )
 
             return DetectionResult(
-                striker,
-                coins,
-                boardRect,
-                pockets
+                striker = striker,
+                coins = coins,
+                boardRect = board,
+                pockets = pockets
             )
 
         } catch (e: Exception) {
 
             Log.e(
-                "VisionEngine",
-                "Detection failed",
+                TAG,
+                "Detection error",
                 e
             )
 
@@ -173,15 +207,14 @@ object VisionEngine {
 
     private fun detectBoard(
         hsv: Mat,
-        w: Int,
-        h: Int
+        width: Int,
+        height: Int
     ): RectF? {
 
         val mask = Mat()
-
         val kernel = Imgproc.getStructuringElement(
             Imgproc.MORPH_RECT,
-            Size(7.0, 7.0)
+            Size(9.0, 9.0)
         )
 
         val contours = mutableListOf<MatOfPoint>()
@@ -216,23 +249,30 @@ object VisionEngine {
 
             for (contour in contours) {
 
-                val area = Imgproc.contourArea(contour)
+                val area = Imgproc.contourArea(
+                    contour
+                )
 
-                if (area < w * h * 0.08) {
+                if (area < width * height * 0.06) {
                     continue
                 }
 
-                val rect = Imgproc.boundingRect(contour)
+                val rect = Imgproc.boundingRect(
+                    contour
+                )
 
                 val ratio =
                     rect.width.toFloat() /
                     rect.height.toFloat()
 
+                // Carrom board is approximately square
                 if (ratio < 0.70f ||
                     ratio > 1.40f
-                ) {
-                    continue
-                }
+                ) continue
+
+                if (rect.width < width * 0.35 ||
+                    rect.height < height * 0.20
+                ) continue
 
                 if (area > bestArea) {
 
@@ -255,8 +295,8 @@ object VisionEngine {
             kernel.release()
             hierarchy.release()
 
-            for (contour in contours) {
-                contour.release()
+            contours.forEach {
+                it.release()
             }
         }
     }
@@ -268,17 +308,17 @@ object VisionEngine {
         radius: Int
     ): DoubleArray? {
 
-        val size = maxOf(2, radius / 3)
+        val size = max(2, radius / 3)
 
-        val left = maxOf(0, x - size)
-        val top = maxOf(0, y - size)
+        val left = max(0, x - size)
+        val top = max(0, y - size)
 
-        val right = minOf(
+        val right = min(
             hsv.cols(),
             x + size + 1
         )
 
-        val bottom = minOf(
+        val bottom = min(
             hsv.rows(),
             y + size + 1
         )
@@ -312,10 +352,9 @@ object VisionEngine {
         v: Double
     ): Boolean {
 
-        // Green striker
         return h in 35.0..95.0 &&
-               s > 65.0 &&
-               v > 65.0
+            s > 55.0 &&
+            v > 55.0
     }
 
     private fun isCoinColor(
@@ -326,17 +365,41 @@ object VisionEngine {
 
         val red =
             (h <= 12.0 || h >= 170.0) &&
-            s > 65.0 &&
+            s > 60.0 &&
             v > 65.0
 
         val white =
-            s < 75.0 &&
-            v > 130.0
+            s < 90.0 &&
+            v > 120.0
 
         val black =
-            v < 105.0
+            v < 100.0
 
         return red || white || black
+    }
+
+    private fun isDuplicate(
+        candidate: Circle,
+        existing: List<Circle>
+    ): Boolean {
+
+        for (coin in existing) {
+
+            val dx = candidate.x - coin.x
+            val dy = candidate.y - coin.y
+
+            val distance = sqrt(
+                dx * dx + dy * dy
+            )
+
+            if (distance <
+                min(candidate.radius, coin.radius) * 0.75f
+            ) {
+                return true
+            }
+        }
+
+        return false
     }
 
     private fun derivePockets(
@@ -372,10 +435,10 @@ object VisionEngine {
     private fun emptyResult(): DetectionResult {
 
         return DetectionResult(
-            null,
-            emptyList(),
-            null,
-            emptyList()
+            striker = null,
+            coins = emptyList(),
+            boardRect = null,
+            pockets = emptyList()
         )
     }
 }
