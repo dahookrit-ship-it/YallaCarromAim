@@ -1,9 +1,14 @@
+
 package com.carromassist
 
 import android.graphics.PointF
 import kotlin.math.*
 
-data class Circle(val cx: Float, val cy: Float, val r: Float)
+data class Circle(
+    val cx: Float,
+    val cy: Float,
+    val r: Float
+)
 
 data class TrajectoryResult(
     val segments: List<Pair<PointF, PointF>>,
@@ -16,97 +21,370 @@ data class TrajectoryResult(
 
 object PhysicsEngine {
 
-    private const val STEP = 3f
-    private const val MAX_STEPS = 4000
-    private const val MAX_BOUNCES = 6
+    private const val STEP = 2.5f
+    private const val MAX_STEPS = 3000
+    private const val MAX_BOUNCES = 5
+    private const val DRAW_INTERVAL = 8
 
-    var boardLeft   = 0f
-    var boardTop    = 0f
-    var boardRight  = 0f
+    var boardLeft = 0f
+    var boardTop = 0f
+    var boardRight = 0f
     var boardBottom = 0f
+
     var pockets: List<PointF> = emptyList()
 
-    fun trace(sx: Float, sy: Float, dx: Float, dy: Float, coins: List<Circle>, strikerR: Float): TrajectoryResult {
-        val segments = mutableListOf<Pair<PointF, PointF>>()
-        var x = sx; var y = sy
-        var vx = dx; var vy = dy
-        var bounces = 0
-        var prevX = x; var prevY = y
+    fun trace(
+        sx: Float,
+        sy: Float,
+        dx: Float,
+        dy: Float,
+        coins: List<Circle>,
+        strikerR: Float
+    ): TrajectoryResult {
+
+        val segments =
+            mutableListOf<Pair<PointF, PointF>>()
+
+        val deflectSegments =
+            mutableListOf<Pair<PointF, PointF>>()
+
+        var x = sx
+        var y = sy
+
+        val direction = normalize(dx, dy)
+
+        var vx = direction.first
+        var vy = direction.second
+
+        var prevX = x
+        var prevY = y
+
         var hitCoin: Circle? = null
-        var ghostBall: PointF? = null
-        var deflectSegs = mutableListOf<Pair<PointF, PointF>>()
+        var ghost: PointF? = null
         var pocketed: Circle? = null
 
-        for (step in 0..MAX_STEPS) {
-            val nextX = x + vx * STEP
-            val nextY = y + vy * STEP
+        var bounces = 0
 
-            var wallBounced = false
-            if (nextX < boardLeft + strikerR) { vx = abs(vx); wallBounced = true }
-            else if (nextX > boardRight - strikerR) { vx = -abs(vx); wallBounced = true }
-            if (nextY < boardTop + strikerR) { vy = abs(vy); wallBounced = true }
-            else if (nextY > boardBottom - strikerR) { vy = -abs(vy); wallBounced = true }
+        for (step in 0 until MAX_STEPS) {
 
-            if (wallBounced) {
-                segments += PointF(prevX, prevY) to PointF(x, y)
-                prevX = x; prevY = y
-                if (++bounces >= MAX_BOUNCES) break
-                continue
+            val nx = x + vx * STEP
+            val ny = y + vy * STEP
+
+            if (isNearPocket(nx, ny, strikerR)) {
+                addSegment(
+                    segments,
+                    prevX,
+                    prevY,
+                    x,
+                    y
+                )
+                break
             }
-            x = nextX; y = nextY
+
+            var bounced = false
+
+            if (nx < boardLeft + strikerR) {
+                vx = abs(vx)
+                bounced = true
+            } else if (nx > boardRight - strikerR) {
+                vx = -abs(vx)
+                bounced = true
+            }
+
+            if (ny < boardTop + strikerR) {
+                vy = abs(vy)
+                bounced = true
+            } else if (ny > boardBottom - strikerR) {
+                vy = -abs(vy)
+                bounced = true
+            }
+
+            if (bounced) {
+                bounces++
+
+                if (bounces > MAX_BOUNCES) break
+            }
+
+            x = nx
+            y = ny
+
+            if (step % DRAW_INTERVAL == 0) {
+                addSegment(
+                    segments,
+                    prevX,
+                    prevY,
+                    x,
+                    y
+                )
+
+                prevX = x
+                prevY = y
+            }
+
+            var collision: Circle? = null
+            var collisionDistance = Float.MAX_VALUE
 
             for (coin in coins) {
-                val d = sqrt((x - coin.cx).pow(2) + (y - coin.cy).pow(2))
-                if (d < coin.r + strikerR) {
-                    segments += PointF(prevX, prevY) to PointF(x, y)
-                    ghostBall = PointF(x, y)
-                    hitCoin = coin
-                    val nx = (coin.cx - x) / d
-                    val ny = (coin.cy - y) / d
-                    deflectSegs.addAll(traceCoinPath(coin.cx, coin.cy, nx, ny, coin.r, coins - coin))
-                    if (deflectSegs.isNotEmpty() && isNearPocket(deflectSegs.last().second.x, deflectSegs.last().second.y, coin.r)) {
+
+                val distance = hypot(
+                    x - coin.cx,
+                    y - coin.cy
+                )
+
+                if (distance < strikerR + coin.r &&
+                    distance < collisionDistance
+                ) {
+                    collision = coin
+                    collisionDistance = distance
+                }
+            }
+
+            if (collision != null) {
+
+                val coin = collision
+
+                addSegment(
+                    segments,
+                    prevX,
+                    prevY,
+                    x,
+                    y
+                )
+
+                hitCoin = coin
+
+                ghost = PointF(x, y)
+
+                val normal = normalize(
+                    coin.cx - x,
+                    coin.cy - y
+                )
+
+                deflectSegments.addAll(
+                    traceCoinPath(
+                        coin.cx,
+                        coin.cy,
+                        normal.first,
+                        normal.second,
+                        coin.r,
+                        coins.filter { it !== coin }
+                    )
+                )
+
+                if (isNearPocket(
+                        coin.cx,
+                        coin.cy,
+                        coin.r
+                    )
+                ) {
+                    pocketed = coin
+                } else if (
+                    deflectSegments.isNotEmpty()
+                ) {
+
+                    val last =
+                        deflectSegments.last().second
+
+                    if (isNearPocket(
+                            last.x,
+                            last.y,
+                            coin.r
+                        )
+                    ) {
                         pocketed = coin
                     }
-                    return TrajectoryResult(segments, hitCoin, deflectSegs, ghostBall, bounces, pocketed)
+                }
+
+                return TrajectoryResult(
+                    segments,
+                    hitCoin,
+                    deflectSegments,
+                    ghost,
+                    bounces,
+                    pocketed
+                )
+            }
+        }
+
+        addSegment(
+            segments,
+            prevX,
+            prevY,
+            x,
+            y
+        )
+
+        return TrajectoryResult(
+            segments,
+            null,
+            emptyList(),
+            null,
+            bounces,
+            null
+        )
+    }
+
+    private fun traceCoinPath(
+        sx: Float,
+        sy: Float,
+        dx: Float,
+        dy: Float,
+        coinR: Float,
+        others: List<Circle>
+    ): List<Pair<PointF, PointF>> {
+
+        val segments =
+            mutableListOf<Pair<PointF, PointF>>()
+
+        var x = sx
+        var y = sy
+
+        val direction = normalize(dx, dy)
+
+        var vx = direction.first
+        var vy = direction.second
+
+        var prevX = x
+        var prevY = y
+
+        var bounces = 0
+
+        for (step in 0 until MAX_STEPS) {
+
+            val nx = x + vx * STEP
+            val ny = y + vy * STEP
+
+            if (isNearPocket(nx, ny, coinR)) {
+
+                addSegment(
+                    segments,
+                    prevX,
+                    prevY,
+                    nx,
+                    ny
+                )
+
+                break
+            }
+
+            var bounced = false
+
+            if (nx < boardLeft + coinR) {
+                vx = abs(vx)
+                bounced = true
+            } else if (nx > boardRight - coinR) {
+                vx = -abs(vx)
+                bounced = true
+            }
+
+            if (ny < boardTop + coinR) {
+                vy = abs(vy)
+                bounced = true
+            } else if (ny > boardBottom - coinR) {
+                vy = -abs(vy)
+                bounced = true
+            }
+
+            if (bounced) {
+                bounces++
+
+                if (bounces > 3) break
+            }
+
+            x = nx
+            y = ny
+
+            if (step % DRAW_INTERVAL == 0) {
+
+                addSegment(
+                    segments,
+                    prevX,
+                    prevY,
+                    x,
+                    y
+                )
+
+                prevX = x
+                prevY = y
+            }
+
+            // Check collision with another coin
+            for (other in others) {
+
+                val distance = hypot(
+                    x - other.cx,
+                    y - other.cy
+                )
+
+                if (distance < coinR + other.r) {
+
+                    addSegment(
+                        segments,
+                        prevX,
+                        prevY,
+                        x,
+                        y
+                    )
+
+                    return segments
                 }
             }
         }
-        segments += PointF(prevX, prevY) to PointF(x, y)
-        return TrajectoryResult(segments, null, emptyList(), null, bounces, null)
+
+        addSegment(
+            segments,
+            prevX,
+            prevY,
+            x,
+            y
+        )
+
+        return segments
     }
 
-    private fun traceCoinPath(sx: Float, sy: Float, dx: Float, dy: Float, coinR: Float, others: List<Circle>): List<Pair<PointF, PointF>> {
-        val segs = mutableListOf<Pair<PointF, PointF>>()
-        var x = sx; var y = sy; var vx = dx; var vy = dy
-        var pX = x; var pY = y
-        var b = 0
-        for (step in 0..1500) {
-            x += vx * STEP; y += vy * STEP
-            var wallB = false
-            if (x < boardLeft + coinR) { vx = abs(vx); wallB = true }
-            else if (x > boardRight - coinR) { vx = -abs(vx); wallB = true }
-            if (y < boardTop + coinR) { vy = abs(vy); wallB = true }
-            else if (y > boardBottom - coinR) { vy = -abs(vy); wallB = true }
-            
-            if (wallB) {
-                segs += PointF(pX, pY) to PointF(x, y)
-                pX = x; pY = y
-                if (++b >= 3) break
-            }
-            if (isNearPocket(x, y, coinR)) {
-                segs += PointF(pX, pY) to PointF(x, y)
-                break
-            }
+    private fun addSegment(
+        list: MutableList<Pair<PointF, PointF>>,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float
+    ) {
+
+        if (hypot(x2 - x1, y2 - y1) < 1f) {
+            return
         }
-        if (segs.isEmpty()) segs += PointF(pX, pY) to PointF(x, y)
-        return segs
+
+        list.add(
+            PointF(x1, y1) to PointF(x2, y2)
+        )
     }
 
-    private fun isNearPocket(x: Float, y: Float, coinR: Float): Boolean =
-        pockets.any { sqrt((x - it.x).pow(2) + (y - it.y).pow(2)) < coinR * 4.0f }
+    private fun isNearPocket(
+        x: Float,
+        y: Float,
+        coinR: Float
+    ): Boolean {
 
-    fun normalize(dx: Float, dy: Float): Pair<Float, Float> {
-        val l = sqrt(dx*dx + dy*dy)
-        return if (l < 0.001f) 0f to -1f else dx / l to dy / l
+        return pockets.any { pocket ->
+
+            hypot(
+                x - pocket.x,
+                y - pocket.y
+            ) < coinR * 3.5f
+        }
+    }
+
+    fun normalize(
+        dx: Float,
+        dy: Float
+    ): Pair<Float, Float> {
+
+        val length = hypot(dx, dy)
+
+        return if (length < 0.001f) {
+            0f to -1f
+        } else {
+            dx / length to dy / length
+        }
     }
 }
