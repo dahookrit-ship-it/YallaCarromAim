@@ -1,10 +1,12 @@
+
 package com.carromassist
 
 import android.app.Activity
-import android.content.*
-import android.content.pm.PackageManager
+import android.content.Context
+import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
@@ -21,7 +23,7 @@ class MainActivity : AppCompatActivity() {
         const val REQUEST_SCREEN_CAPTURE = 1002
     }
 
-    private lateinit var mediaProjectionManager: MediaProjectionManager
+    private lateinit var projectionManager: MediaProjectionManager
     private lateinit var statusText: TextView
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
@@ -30,88 +32,137 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        if (!OpenCVLoader.initDebug()) {
-            Toast.makeText(this, "Vision Engine Error", Toast.LENGTH_LONG).show()
+        statusText = findViewById(R.id.statusText)
+        btnStart = findViewById(R.id.btnStart)
+        btnStop = findViewById(R.id.btnStop)
+
+        projectionManager =
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+
+        try {
+            if (!OpenCVLoader.initDebug()) {
+                Toast.makeText(this, "OpenCV initialization failed", Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Vision Engine Error: ${e.message}", Toast.LENGTH_LONG).show()
         }
 
-        mediaProjectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        statusText = findViewById(R.id.statusText)
-        btnStart   = findViewById(R.id.btnStart)
-        btnStop    = findViewById(R.id.btnStop)
+        btnStart.setOnClickListener {
+            checkAndStart()
+        }
 
-        btnStart.setOnClickListener { checkAndStart() }
-        btnStop.setOnClickListener  { stopAssist() }
+        btnStop.setOnClickListener {
+            stopAssist()
+        }
 
         updateUI(OverlayService.isRunning)
     }
 
     private fun checkAndStart() {
-        if (!Settings.canDrawOverlays(this)) {
-            val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-            startActivityForResult(intent, REQUEST_OVERLAY)
-            return
+        try {
+            if (!Settings.canDrawOverlays(this)) {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivityForResult(intent, REQUEST_OVERLAY)
+                return
+            }
+
+            requestScreenCapture()
+
+        } catch (e: Exception) {
+            showError("START ERROR: ${e.message}")
         }
-        requestScreenCapture()
     }
 
     private fun requestScreenCapture() {
-        startActivityForResult(mediaProjectionManager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
+        try {
+            startActivityForResult(
+                projectionManager.createScreenCaptureIntent(),
+                REQUEST_SCREEN_CAPTURE
+            )
+        } catch (e: Exception) {
+            showError("SCREEN CAPTURE ERROR: ${e.message}")
+        }
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    @Deprecated("Deprecated in Android API")
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?
+    ) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_OVERLAY && Settings.canDrawOverlays(this)) requestScreenCapture()
-        else if (requestCode == REQUEST_SCREEN_CAPTURE && resultCode == Activity.RESULT_OK && data != null) {
-            startOverlayService(resultCode, data)
+
+        if (requestCode == REQUEST_OVERLAY) {
+            if (Settings.canDrawOverlays(this)) {
+                requestScreenCapture()
+            } else {
+                showError("Overlay permission denied")
+            }
+            return
+        }
+
+        if (requestCode == REQUEST_SCREEN_CAPTURE) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                startOverlayService(resultCode, data)
+            } else {
+                showError("Screen capture permission denied")
+            }
         }
     }
 
     private fun startOverlayService(resultCode: Int, data: Intent) {
-        val intent = Intent(this, OverlayService::class.java).apply {
-            putExtra(OverlayService.EXTRA_RESULT_CODE, resultCode)
-            putExtra(OverlayService.EXTRA_RESULT_DATA, data)
+        try {
+            val serviceIntent = Intent(this, OverlayService::class.java).apply {
+                putExtra(OverlayService.EXTRA_RESULT_CODE, resultCode)
+                putExtra(OverlayService.EXTRA_RESULT_DATA, data)
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+
+            updateUI(true)
+
+            Toast.makeText(this, "SENTRY ACTIVATED", Toast.LENGTH_SHORT).show()
+
+        } catch (e: Exception) {
+            updateUI(false)
+            showError("SERVICE ERROR: ${e.message}")
         }
-        startForegroundService(intent)
-        updateUI(true)
-        launchCarromMatch()
     }
 
     private fun stopAssist() {
-        stopService(Intent(this, OverlayService::class.java))
-        updateUI(false)
+        try {
+            stopService(Intent(this, OverlayService::class.java))
+            updateUI(false)
+            Toast.makeText(this, "SENTRY STOPPED", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            showError("STOP ERROR: ${e.message}")
+        }
     }
 
     private fun updateUI(running: Boolean) {
-        statusText.text = if (running) "SENTRY: [ACTIVE]" else "SENTRY: [INACTIVE]"
+        statusText.text =
+            if (running) "SENTRY: [ACTIVE]" else "SENTRY: [INACTIVE]"
+
         btnStart.visibility = if (running) View.GONE else View.VISIBLE
-        btnStop.visibility  = if (running) View.VISIBLE else View.GONE
+        btnStop.visibility = if (running) View.VISIBLE else View.GONE
     }
 
-    private fun launchCarromMatch() {
-        // bitAIM+ logic: Exhaustive search for ALL carrom packages to ensure launch!
-        val packages = listOf(
-            "com.miniclip.carrom",
-            "com.miniclip.carrompool",
-            "com.miniclip.carrom.pool",
-            "com.miniclip.carrom.disc",
-            "com.miniclip.carromplay"
-        )
-        
-        var launched = false
-        for (pkg in packages) {
-            try {
-                val intent = packageManager.getLaunchIntentForPackage(pkg)
-                if (intent != null) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                    startActivity(intent)
-                    launched = true
-                    break
-                }
-            } catch (_: Exception) {}
-        }
+    private fun showError(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
 
-        if (!launched) {
-            Toast.makeText(this, "Launch failed! Please start the game manually.", Toast.LENGTH_LONG).show()
+    override fun onResume() {
+        super.onResume()
+
+        if (::statusText.isInitialized) {
+            updateUI(OverlayService.isRunning)
         }
     }
 }
