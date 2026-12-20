@@ -8,15 +8,12 @@ import android.util.Log
 import org.opencv.android.Utils
 import org.opencv.core.*
 import org.opencv.imgproc.Imgproc
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import kotlin.math.*
 
 object VisionEngine {
 
     private const val TAG = "VisionEngine"
 
-    // Wooden board HSV range
     private val BOARD_LOWER = Scalar(5.0, 20.0, 65.0)
     private val BOARD_UPPER = Scalar(35.0, 240.0, 255.0)
 
@@ -32,9 +29,7 @@ object VisionEngine {
         if (bitmap.isRecycled ||
             bitmap.width <= 0 ||
             bitmap.height <= 0
-        ) {
-            return emptyResult()
-        }
+        ) return emptyResult()
 
         val src = Mat()
         val hsv = Mat()
@@ -42,22 +37,12 @@ object VisionEngine {
         val circles = Mat()
 
         try {
-
             Utils.bitmapToMat(bitmap, src)
 
             if (src.empty()) return emptyResult()
 
-            Imgproc.cvtColor(
-                src,
-                hsv,
-                Imgproc.COLOR_RGBA2HSV
-            )
-
-            Imgproc.cvtColor(
-                src,
-                gray,
-                Imgproc.COLOR_RGBA2GRAY
-            )
+            Imgproc.cvtColor(src, hsv, Imgproc.COLOR_RGBA2HSV)
+            Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
 
             val board = detectBoard(
                 hsv,
@@ -102,23 +87,34 @@ object VisionEngine {
             val coins = mutableListOf<Circle>()
 
             if (!circles.empty()) {
-
                 for (i in 0 until circles.cols()) {
 
-                    val data = circles.get(0, i)
+                    val values = circles.get(0, i)
                         ?: continue
 
-                    if (data.size < 3) continue
+                    if (values.size < 3) continue
 
-                    val cx = data[0].toFloat()
-                    val cy = data[1].toFloat()
-                    val radius = data[2].toFloat()
+                    val cx = values[0].toFloat()
+                    val cy = values[1].toFloat()
+                    val radius = values[2].toFloat()
 
                     if (!board.contains(cx, cy)) continue
 
                     if (radius < minRadius ||
                         radius > maxRadius
                     ) continue
+
+                    val candidate = Circle(cx, cy, radius)
+
+                    // Ignore the four large corner pockets.
+                    if (isNearAnyPocket(candidate, pockets)) {
+                        continue
+                    }
+
+                    // Ignore fixed red decorative rail markers.
+                    if (isNearRailMarker(candidate, board)) {
+                        continue
+                    }
 
                     val color = getAverageHSV(
                         hsv,
@@ -131,28 +127,20 @@ object VisionEngine {
                     val s = color[1]
                     val v = color[2]
 
-                    val detected = Circle(
-                        cx,
-                        cy,
-                        radius
-                    )
-
                     when {
 
-                        isStriker(h, s, v) -> {
-
+                        isGreenStriker(h, s, v) -> {
                             if (striker == null ||
                                 radius > strikerRadius
                             ) {
-                                striker = detected
+                                striker = candidate
                                 strikerRadius = radius
                             }
                         }
 
-                        isCoinColor(h, s, v) -> {
-
-                            if (!isDuplicate(detected, coins)) {
-                                coins.add(detected)
+                        isPlayableCoin(h, s, v) -> {
+                            if (!isDuplicate(candidate, coins)) {
+                                coins.add(candidate)
                             }
                         }
                     }
@@ -161,11 +149,8 @@ object VisionEngine {
 
             Log.d(
                 TAG,
-                "YALLA DETECTION: " +
-                    "Board=true, " +
-                    "Striker=${striker != null}, " +
-                    "Coins=${coins.size}, " +
-                    "Pockets=${pockets.size}"
+                "Board=true, Striker=${striker != null}, " +
+                    "Coins=${coins.size}, Pockets=${pockets.size}"
             )
 
             return DetectionResult(
@@ -176,12 +161,10 @@ object VisionEngine {
             )
 
         } catch (e: Exception) {
-
             Log.e(TAG, "Detection error", e)
             return emptyResult()
 
         } finally {
-
             src.release()
             hsv.release()
             gray.release()
@@ -196,7 +179,6 @@ object VisionEngine {
     ): RectF? {
 
         val mask = Mat()
-
         val kernel = Imgproc.getStructuringElement(
             Imgproc.MORPH_RECT,
             Size(9.0, 9.0)
@@ -206,7 +188,6 @@ object VisionEngine {
         val hierarchy = Mat()
 
         try {
-
             Core.inRange(
                 hsv,
                 BOARD_LOWER,
@@ -236,28 +217,20 @@ object VisionEngine {
 
                 val area = Imgproc.contourArea(contour)
 
-                if (area < width * height * 0.06) {
-                    continue
-                }
+                if (area < width * height * 0.06) continue
 
                 val rect = Imgproc.boundingRect(contour)
 
                 val ratio =
-                    rect.width.toFloat() /
-                    rect.height.toFloat()
+                    rect.width.toFloat() / rect.height.toFloat()
 
-                if (ratio < 0.70f || ratio > 1.40f) {
-                    continue
-                }
+                if (ratio < 0.70f || ratio > 1.40f) continue
 
                 if (rect.width < width * 0.35 ||
                     rect.height < height * 0.20
-                ) {
-                    continue
-                }
+                ) continue
 
                 if (area > bestArea) {
-
                     bestArea = area
 
                     bestRect = RectF(
@@ -272,14 +245,11 @@ object VisionEngine {
             return bestRect
 
         } finally {
-
             mask.release()
             kernel.release()
             hierarchy.release()
 
-            contours.forEach {
-                it.release()
-            }
+            contours.forEach { it.release() }
         }
     }
 
@@ -295,27 +265,13 @@ object VisionEngine {
         val left = max(0, x - size)
         val top = max(0, y - size)
 
-        val right = min(
-            hsv.cols(),
-            x + size + 1
-        )
+        val right = min(hsv.cols(), x + size + 1)
+        val bottom = min(hsv.rows(), y + size + 1)
 
-        val bottom = min(
-            hsv.rows(),
-            y + size + 1
-        )
-
-        if (right <= left || bottom <= top) {
-            return null
-        }
+        if (right <= left || bottom <= top) return null
 
         val roi = hsv.submat(
-            Rect(
-                left,
-                top,
-                right - left,
-                bottom - top
-            )
+            Rect(left, top, right - left, bottom - top)
         )
 
         try {
@@ -325,18 +281,19 @@ object VisionEngine {
         }
     }
 
-    private fun isStriker(
+    // Green flower-shaped striker in the supplied game screenshot.
+    private fun isGreenStriker(
         h: Double,
         s: Double,
         v: Double
     ): Boolean {
-
-        return h in 35.0..95.0 &&
+        return h in 35.0..100.0 &&
             s > 55.0 &&
             v > 55.0
     }
 
-    private fun isCoinColor(
+    // Black, white and red playable pucks.
+    private fun isPlayableCoin(
         h: Double,
         s: Double,
         v: Double
@@ -344,14 +301,15 @@ object VisionEngine {
 
         val red =
             (h <= 12.0 || h >= 170.0) &&
-            s > 60.0 &&
-            v > 65.0
+                s > 60.0 &&
+                v > 65.0
 
         val white =
-            s < 90.0 &&
-            v > 120.0
+            s < 75.0 &&
+                v > 145.0
 
-        val black = v < 100.0
+        val black =
+            v < 90.0
 
         return red || white || black
     }
@@ -362,19 +320,14 @@ object VisionEngine {
     ): Boolean {
 
         for (coin in existing) {
-
             val dx = candidate.cx - coin.cx
             val dy = candidate.cy - coin.cy
 
-            val distance = sqrt(
-                dx * dx + dy * dy
-            )
+            val distance = hypot(dx, dy)
 
             if (distance <
                 min(candidate.r, coin.r) * 0.75f
-            ) {
-                return true
-            }
+            ) return true
         }
 
         return false
@@ -384,30 +337,63 @@ object VisionEngine {
         board: RectF
     ): List<PointF> {
 
-        val p = board.width() * 0.055f
+        val px = board.width() * 0.055f
+        val py = board.height() * 0.073f
 
         return listOf(
-            PointF(
-                board.left + p,
-                board.top + p
-            ),
-            PointF(
-                board.right - p,
-                board.top + p
-            ),
-            PointF(
-                board.left + p,
-                board.bottom - p
-            ),
-            PointF(
-                board.right - p,
-                board.bottom - p
-            )
+            PointF(board.left + px, board.top + py),
+            PointF(board.right - px, board.top + py),
+            PointF(board.left + px, board.bottom - py),
+            PointF(board.right - px, board.bottom - py)
         )
     }
 
-    private fun emptyResult(): DetectionResult {
+    private fun isNearAnyPocket(
+        circle: Circle,
+        pockets: List<PointF>
+    ): Boolean {
 
+        return pockets.any { pocket ->
+            hypot(
+                circle.cx - pocket.x,
+                circle.cy - pocket.y
+            ) < circle.r * 2.5f + 12f
+        }
+    }
+
+    // Approximate locations of the fixed red guide circles
+    // visible on the board rails in the supplied screenshot.
+    private fun isNearRailMarker(
+        circle: Circle,
+        board: RectF
+    ): Boolean {
+
+        val markers = listOf(
+            PointF(0.225f, 0.16f),
+            PointF(0.775f, 0.16f),
+            PointF(0.155f, 0.23f),
+            PointF(0.845f, 0.23f),
+            PointF(0.155f, 0.72f),
+            PointF(0.845f, 0.72f),
+            PointF(0.225f, 0.79f),
+            PointF(0.775f, 0.79f)
+        )
+
+        val tolerance = board.width() * 0.035f
+
+        return markers.any { marker ->
+
+            val mx = board.left + marker.x * board.width()
+            val my = board.top + marker.y * board.height()
+
+            hypot(
+                circle.cx - mx,
+                circle.cy - my
+            ) < tolerance
+        }
+    }
+
+    private fun emptyResult(): DetectionResult {
         return DetectionResult(
             striker = null,
             coins = emptyList(),
