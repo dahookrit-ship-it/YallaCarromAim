@@ -16,7 +16,7 @@ object VisionEngine {
 
     private const val TAG = "VisionEngine"
 
-    // Yalla Ludo wooden board HSV
+    // Wooden board HSV range
     private val BOARD_LOWER = Scalar(5.0, 20.0, 65.0)
     private val BOARD_UPPER = Scalar(35.0, 240.0, 255.0)
 
@@ -47,7 +47,6 @@ object VisionEngine {
 
             if (src.empty()) return emptyResult()
 
-            // Android Bitmap is RGBA
             Imgproc.cvtColor(
                 src,
                 hsv,
@@ -68,11 +67,7 @@ object VisionEngine {
 
             val pockets = derivePockets(board)
 
-            Imgproc.medianBlur(
-                gray,
-                gray,
-                5
-            )
+            Imgproc.medianBlur(gray, gray, 5)
 
             val minDimension = min(
                 src.cols(),
@@ -119,9 +114,7 @@ object VisionEngine {
                     val cy = data[1].toFloat()
                     val radius = data[2].toFloat()
 
-                    if (!board.contains(cx, cy)) {
-                        continue
-                    }
+                    if (!board.contains(cx, cy)) continue
 
                     if (radius < minRadius ||
                         radius > maxRadius
@@ -158,11 +151,7 @@ object VisionEngine {
 
                         isCoinColor(h, s, v) -> {
 
-                            if (!isDuplicate(
-                                    detected,
-                                    coins
-                                )
-                            ) {
+                            if (!isDuplicate(detected, coins)) {
                                 coins.add(detected)
                             }
                         }
@@ -188,12 +177,7 @@ object VisionEngine {
 
         } catch (e: Exception) {
 
-            Log.e(
-                TAG,
-                "Detection error",
-                e
-            )
-
+            Log.e(TAG, "Detection error", e)
             return emptyResult()
 
         } finally {
@@ -212,6 +196,7 @@ object VisionEngine {
     ): RectF? {
 
         val mask = Mat()
+
         val kernel = Imgproc.getStructuringElement(
             Imgproc.MORPH_RECT,
             Size(9.0, 9.0)
@@ -249,30 +234,27 @@ object VisionEngine {
 
             for (contour in contours) {
 
-                val area = Imgproc.contourArea(
-                    contour
-                )
+                val area = Imgproc.contourArea(contour)
 
                 if (area < width * height * 0.06) {
                     continue
                 }
 
-                val rect = Imgproc.boundingRect(
-                    contour
-                )
+                val rect = Imgproc.boundingRect(contour)
 
                 val ratio =
                     rect.width.toFloat() /
                     rect.height.toFloat()
 
-                // Carrom board is approximately square
-                if (ratio < 0.70f ||
-                    ratio > 1.40f
-                ) continue
+                if (ratio < 0.70f || ratio > 1.40f) {
+                    continue
+                }
 
                 if (rect.width < width * 0.35 ||
                     rect.height < height * 0.20
-                ) continue
+                ) {
+                    continue
+                }
 
                 if (area > bestArea) {
 
@@ -337,11 +319,8 @@ object VisionEngine {
         )
 
         try {
-
             return Core.mean(roi).`val`
-
         } finally {
-
             roi.release()
         }
     }
@@ -372,8 +351,7 @@ object VisionEngine {
             s < 90.0 &&
             v > 120.0
 
-        val black =
-            v < 100.0
+        val black = v < 100.0
 
         return red || white || black
     }
@@ -385,15 +363,15 @@ object VisionEngine {
 
         for (coin in existing) {
 
-            val dx = candidate.x - coin.x
-            val dy = candidate.y - coin.y
+            val dx = candidate.cx - coin.cx
+            val dy = candidate.cy - coin.cy
 
             val distance = sqrt(
                 dx * dx + dy * dy
             )
 
             if (distance <
-                min(candidate.radius, coin.radius) * 0.75f
+                min(candidate.r, coin.r) * 0.75f
             ) {
                 return true
             }
@@ -409,22 +387,18 @@ object VisionEngine {
         val p = board.width() * 0.055f
 
         return listOf(
-
             PointF(
                 board.left + p,
                 board.top + p
             ),
-
             PointF(
                 board.right - p,
                 board.top + p
             ),
-
             PointF(
                 board.left + p,
                 board.bottom - p
             ),
-
             PointF(
                 board.right - p,
                 board.bottom - p
